@@ -51,6 +51,94 @@ test('request throws with status and body on a non-2xx', async () => {
   );
 });
 
+test('getCredentials refuses a URL that sends the credentials in clear or holds some itself', () => {
+  const env = (url) => ({ BITBUCKET_URL: url, BITBUCKET_USER: 'u', BITBUCKET_TOKEN: 't' });
+  assert.throws(() => getCredentials(env('http://bitbucket.example.com')), /must be an https:\/\/ address/);
+  assert.throws(() => getCredentials(env('ftp://bitbucket.example.com')), /must be an https:\/\/ address/);
+  assert.throws(() => getCredentials(env('bitbucket.example.com')), /is not a URL/);
+  // fetch refuses such a URL with a message that quotes all of it, and that
+  // message was the text of every tool result. Ours names the variable only.
+  const withSecret = ['https://Example_User', 'Example_Secret@bitbucket.example.com'].join(':');
+  assert.throws(() => getCredentials(env(withSecret)), (e) => {
+    assert.match(e.message, /must not carry a user name or password/);
+    assert.doesNotMatch(e.message, /Example_Secret|Example_User/);
+    return true;
+  });
+  // Nothing leaves the machine on a loopback address, so http is fine there.
+  for (const local of ['http://localhost:7990', 'http://127.0.0.1:7990/bitbucket', 'http://[::1]:7990']) {
+    assert.equal(getCredentials(env(`${local}/`)).url, local);
+  }
+});
+
+test('request carries a time limit and does not follow redirects', async () => {
+  const impl = fakeFetch({ body: {} });
+  await request('GET', 'https://x', CREDS, undefined, impl);
+  assert.ok(impl.calls[0].init.signal instanceof AbortSignal);
+  assert.equal(impl.calls[0].init.redirect, 'manual');
+});
+
+test('a request that runs into the time limit says so, and a write says it may have arrived', async () => {
+  const timedOut = async () => { throw new DOMException('The operation was aborted due to timeout', 'TimeoutError'); };
+  await assert.rejects(
+    () => request('GET', 'https://x', CREDS, undefined, timedOut),
+    (e) => e.message === 'Bitbucket GET gave no answer within 30 s',
+  );
+  await assert.rejects(
+    () => request('POST', 'https://x', CREDS, { version: 1 }, timedOut),
+    /^Error: Bitbucket POST gave no answer within 30 s; it may still have been carried out/,
+  );
+  // The limit covers the body as well: headers that arrive and a body that
+  // never ends are the same silence.
+  const stalls = async () => ({ ok: true, status: 200, text: timedOut });
+  await assert.rejects(() => request('GET', 'https://x', CREDS, undefined, stalls), /gave no answer within 30 s/);
+  // Any other failure is passed on as it is.
+  const broken = async () => { throw new TypeError('fetch failed'); };
+  await assert.rejects(() => request('GET', 'https://x', CREDS, undefined, broken), /^TypeError: fetch failed$/);
+});
+
+test('a redirect is an error that names the host it points to, and nothing else of the address', async () => {
+  const redirect = (location) => async () => ({
+    ok: false, status: 302, headers: new Headers(location ? { location } : {}), text: async () => '',
+  });
+  await assert.rejects(
+    () => request('POST', 'https://bitbucket.example.com/x', CREDS, {}, redirect('https://login.example.com/sso?return=Example_Session')),
+    (e) => {
+      assert.equal(e.status, 302);
+      assert.match(e.message, /^Bitbucket POST 302: redirected to login\.example\.com and not followed/);
+      assert.doesNotMatch(e.message, /Example_Session|sso/);
+      return true;
+    },
+  );
+  await assert.rejects(
+    () => request('GET', 'https://bitbucket.example.com/x', CREDS, undefined, redirect('/login')),
+    /redirected to bitbucket\.example\.com and not followed/,
+  );
+  await assert.rejects(
+    () => request('GET', 'https://bitbucket.example.com/x', CREDS, undefined, redirect(null)),
+    /redirected to an address it did not name/,
+  );
+  await assert.rejects(
+    () => request('GET', 'https://bitbucket.example.com/x', CREDS, undefined, redirect('https://[')),
+    /redirected to an address that cannot be read/,
+  );
+});
+
+test('a 2xx that is not JSON is an error: a sign-in page is not a merge', async () => {
+  const page = `<!doctype html><title>Sign in</title>${'x'.repeat(5000)}`;
+  const impl = async () => ({ ok: true, status: 200, text: async () => page });
+  await assert.rejects(
+    () => request('POST', 'https://x/pull-requests/7/merge', CREDS, { version: 3 }, impl),
+    (e) => {
+      assert.equal(e.status, 200);
+      assert.match(e.message, /the answer is not JSON/);
+      assert.equal(e.body.raw, page.slice(0, 300));
+      return true;
+    },
+  );
+  // An empty 2xx is still what it was: an answer without a body.
+  assert.equal(await request('GET', 'https://x', CREDS, undefined, fakeFetch({ status: 204 })), null);
+});
+
 test('listPullRequests builds the state and limit query', async () => {
   const impl = fakeFetch({ body: { values: [] } });
   await listPullRequests(CREDS, { project: 'P', repo: 'r', state: 'MERGED', limit: 5 }, { fetchImpl: impl });

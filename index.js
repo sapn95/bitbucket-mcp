@@ -37,7 +37,31 @@ export function getCredentials(env = process.env) {
   if (missing.length) {
     throw new Error(`Missing Bitbucket credentials: ${missing.join(', ')}`);
   }
-  return { url: url.replace(/\/+$/, ''), user, token };
+  return { url: checkedUrl(url).replace(/\/+$/, ''), user, token };
+}
+
+// The user name and the token go out with every request, so where they go is
+// checked once, here. None of the messages repeats the value: a URL written
+// as https://user:password@host holds a secret, and fetch's own refusal of
+// such a URL quotes it in full, which made the password the text of every
+// tool result.
+function checkedUrl(value) {
+  let parsed;
+  try {
+    parsed = new URL(value);
+  } catch {
+    throw new Error('BITBUCKET_URL is not a URL (expected something like https://bitbucket.example.com)');
+  }
+  if (parsed.username || parsed.password) {
+    throw new Error('BITBUCKET_URL must not carry a user name or password; they belong in BITBUCKET_USER and BITBUCKET_TOKEN');
+  }
+  // Basic credentials over plain http are readable by everything on the way.
+  // A loopback address is the exception: nothing leaves the machine there.
+  const loopback = /^(localhost|127(\.\d{1,3}){3}|\[::1\])$/.test(parsed.hostname);
+  if (parsed.protocol !== 'https:' && !(parsed.protocol === 'http:' && loopback)) {
+    throw new Error('BITBUCKET_URL must be an https:// address: the user name and token are sent with every request (http:// is accepted for localhost only)');
+  }
+  return value;
 }
 
 export function authHeader(creds) {
@@ -47,31 +71,75 @@ export function authHeader(creds) {
 
 // --- HTTP core -------------------------------------------------------------
 
+// How long one request may take, the answer's body included. Bitbucket answers
+// these calls in about a second; without a limit a server that never answered
+// held the tool call open for good.
+const TIMEOUT_MS = 30000;
+
+function failure(message, status, body) {
+  const err = new Error(message);
+  err.status = status;
+  err.body = body;
+  return err;
+}
+
 // Injectable so tests never touch the network.
 export async function request(method, url, creds, body, fetchImpl = fetch) {
   const headers = { Authorization: authHeader(creds), Accept: 'application/json' };
-  const init = { method, headers };
+  // redirect: 'manual', because the REST API never answers a correct request
+  // with a redirect. A gateway in front of it does, to its sign-in page, and
+  // followed that page came back as a 200: a merge or a comment "succeeded"
+  // with a page of HTML and nothing had happened.
+  const init = { method, headers, redirect: 'manual', signal: AbortSignal.timeout(TIMEOUT_MS) };
   if (body !== undefined) {
     headers['Content-Type'] = 'application/json';
     init.body = JSON.stringify(body);
   }
-  const response = await fetchImpl(url, init);
-  const text = await response.text();
+  let response;
+  let text;
+  try {
+    response = await fetchImpl(url, init);
+    text = await response.text();
+  } catch (e) {
+    if (e?.name === 'TimeoutError') {
+      // For a write this is not "it did not happen": the request may have
+      // arrived. The message says so, so that nobody repeats a merge blindly.
+      throw new Error(`Bitbucket ${method} gave no answer within ${TIMEOUT_MS / 1000} s${method === 'GET' ? '' : '; it may still have been carried out, so read the pull request before trying again'}`, { cause: e });
+    }
+    throw e;
+  }
+  if (response.status >= 300 && response.status < 400) {
+    throw failure(`Bitbucket ${method} ${response.status}: redirected to ${redirectHost(response, url)} and not followed. The REST API does not redirect; check BITBUCKET_URL and the token.`, response.status, null);
+  }
   let data = null;
+  let json = true;
   if (text) {
     try {
       data = JSON.parse(text);
     } catch {
-      data = { raw: text };
+      json = false;
+      // The start is enough to recognise a sign-in or error page, and a whole
+      // page has no place in a tool result.
+      data = { raw: text.slice(0, 300) };
     }
   }
-  if (!response.ok) {
-    const err = new Error(`Bitbucket ${method} ${response.status}`);
-    err.status = response.status;
-    err.body = data;
-    throw err;
+  if (!response.ok) throw failure(`Bitbucket ${method} ${response.status}`, response.status, data);
+  if (!json) {
+    throw failure(`Bitbucket ${method} ${response.status}: the answer is not JSON, so it did not come from the REST API (a sign-in page or a gateway?). Nothing in it says the request was carried out.`, response.status, data);
   }
   return data;
+}
+
+// Only the host of the target: the rest of a Location header can carry a
+// session or a return address, and neither belongs in an error message.
+function redirectHost(response, url) {
+  const location = response.headers?.get?.('location');
+  if (!location) return 'an address it did not name';
+  try {
+    return new URL(location, url).host;
+  } catch {
+    return 'an address that cannot be read';
+  }
 }
 
 function prBase(creds, project, repo) {

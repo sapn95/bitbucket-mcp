@@ -22,6 +22,13 @@ the code, so the repository holds nothing site-specific.
 
 `BITBUCKET_*` wins when both a `BITBUCKET_*` and a `BB_*` variable are set.
 
+The URL has to be an `https://` address, because the user name and the token
+are sent with every request; plain `http://` is accepted for `localhost` only.
+A URL with a user name or password in it is refused. A request gives up after
+30 seconds, a redirect is reported and not followed, and an answer that is not
+JSON counts as an error, so the sign-in page of a gateway is never taken for a
+result.
+
 Register it with your MCP client, for example:
 
 ```json
