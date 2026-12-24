@@ -83,6 +83,18 @@ function failure(message, status, body) {
   return err;
 }
 
+// Only the host of the target: the rest of a Location header can carry a
+// session or a return address, and neither belongs in an error message.
+function redirectHost(response, url) {
+  const location = response.headers?.get?.('location');
+  if (!location) return 'an address it did not name';
+  try {
+    return new URL(location, url).host;
+  } catch {
+    return 'an address that cannot be read';
+  }
+}
+
 // Injectable so tests never touch the network.
 export async function request(method, url, creds, body, fetchImpl = fetch) {
   const headers = { Authorization: authHeader(creds), Accept: 'application/json' };
@@ -128,18 +140,6 @@ export async function request(method, url, creds, body, fetchImpl = fetch) {
     throw failure(`Bitbucket ${method} ${response.status}: the answer is not JSON, so it did not come from the REST API (a sign-in page or a gateway?). Nothing in it says the request was carried out.`, response.status, data);
   }
   return data;
-}
-
-// Only the host of the target: the rest of a Location header can carry a
-// session or a return address, and neither belongs in an error message.
-function redirectHost(response, url) {
-  const location = response.headers?.get?.('location');
-  if (!location) return 'an address it did not name';
-  try {
-    return new URL(location, url).host;
-  } catch {
-    return 'an address that cannot be read';
-  }
 }
 
 function prBase(creds, project, repo) {
