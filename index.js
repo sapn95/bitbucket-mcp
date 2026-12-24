@@ -74,55 +74,117 @@ export async function request(method, url, creds, body, fetchImpl = fetch) {
   return data;
 }
 
+// --- arguments -------------------------------------------------------------
+
+// Every one of these ends up in a URL, and a string spliced into a path is a
+// path. The input schema says `number` and `string`, but a schema is a hint to
+// the client and nothing here enforced it: an id of "7/merge?version=3#" turned
+// the comment tool into a merge that never passed the confirm gate, and a
+// project of "../../.." pointed a read at any endpoint of the host. So each
+// value is checked for the shape it has to have before a URL exists, and the
+// two that are text are encoded on top of that.
+
+function invalid(name, value, want) {
+  // The value is the caller's own argument; quoting a short piece of it is
+  // what tells them which one to fix.
+  throw new Error(`${name} must be ${want}, got ${String(JSON.stringify(value)).slice(0, 60)}`);
+}
+
+// A project key or a repository slug. `~name` is a personal project. No slash,
+// no query, no fragment, and not a dot segment: the first character is never a
+// dot.
+const SEGMENT = /^~?[A-Za-z0-9_][A-Za-z0-9_.-]{0,127}$/;
+
+function segment(value, name) {
+  if (typeof value !== 'string' || !SEGMENT.test(value)) {
+    invalid(name, value, 'a project key or repository slug (letters, digits, "_", "-", ".")');
+  }
+  return encodeURIComponent(value);
+}
+
+// A pull request id, a comment id, a version, a page size. A string of digits
+// is taken as the number it spells, because some clients send one; anything
+// else that is not a whole number is refused rather than converted.
+function wholeNumber(value, name, min = 1) {
+  const n = typeof value === 'string' && /^\d{1,15}$/.test(value) ? Number(value) : value;
+  if (!Number.isSafeInteger(n) || n < min) invalid(name, value, `a whole number of at least ${min}`);
+  return n;
+}
+
+const STATES = ['OPEN', 'MERGED', 'DECLINED', 'ALL'];
+
+function prState(value) {
+  const state = typeof value === 'string' ? value.toUpperCase() : value;
+  if (!STATES.includes(state)) invalid('state', value, `one of ${STATES.join(', ')}`);
+  return state;
+}
+
+function optionalText(value, name) {
+  if (value === undefined || value === null) return undefined;
+  if (typeof value !== 'string') invalid(name, value, 'a string');
+  return value;
+}
+
 function prBase(creds, project, repo) {
-  return `${creds.url}/rest/api/1.0/projects/${project}/repos/${repo}/pull-requests`;
+  return `${creds.url}/rest/api/1.0/projects/${segment(project, 'project')}/repos/${segment(repo, 'repo')}/pull-requests`;
+}
+
+// One pull request: the base and its id, both checked.
+function prUrl(creds, { project, repo, id }) {
+  return `${prBase(creds, project, repo)}/${wholeNumber(id, 'id')}`;
 }
 
 // --- read ------------------------------------------------------------------
 
 export function listPullRequests(creds, { project, repo, state = 'OPEN', limit = 25 }, deps = {}) {
-  const url = `${prBase(creds, project, repo)}?state=${encodeURIComponent(state)}&limit=${limit}`;
+  const url = `${prBase(creds, project, repo)}?state=${prState(state)}&limit=${wholeNumber(limit, 'limit')}`;
   return request('GET', url, creds, undefined, deps.fetchImpl);
 }
 
-export function getPullRequest(creds, { project, repo, id }, deps = {}) {
-  return request('GET', `${prBase(creds, project, repo)}/${id}`, creds, undefined, deps.fetchImpl);
+export function getPullRequest(creds, args, deps = {}) {
+  return request('GET', prUrl(creds, args), creds, undefined, deps.fetchImpl);
 }
 
-export function getMergeStatus(creds, { project, repo, id }, deps = {}) {
-  return request('GET', `${prBase(creds, project, repo)}/${id}/merge`, creds, undefined, deps.fetchImpl);
+export function getMergeStatus(creds, args, deps = {}) {
+  return request('GET', `${prUrl(creds, args)}/merge`, creds, undefined, deps.fetchImpl);
 }
 
-export function getActivities(creds, { project, repo, id, limit = 100 }, deps = {}) {
-  const url = `${prBase(creds, project, repo)}/${id}/activities?limit=${limit}`;
+export function getActivities(creds, args, deps = {}) {
+  const url = `${prUrl(creds, args)}/activities?limit=${wholeNumber(args.limit ?? 100, 'limit')}`;
   return request('GET', url, creds, undefined, deps.fetchImpl);
 }
 
-export function getBlockerComments(creds, { project, repo, id }, deps = {}) {
-  return request('GET', `${prBase(creds, project, repo)}/${id}/blocker-comments`, creds, undefined, deps.fetchImpl);
+export function getBlockerComments(creds, args, deps = {}) {
+  return request('GET', `${prUrl(creds, args)}/blocker-comments`, creds, undefined, deps.fetchImpl);
 }
 
 // --- write -----------------------------------------------------------------
 
 // A reply threads under parentId; omit it for a top-level comment.
-export function addComment(creds, { project, repo, id, text, parentId }, deps = {}) {
+export function addComment(creds, args, deps = {}) {
+  const { text, parentId } = args;
+  if (typeof text !== 'string' || !text.trim()) invalid('text', text, 'a non-empty string');
   const body = { text };
-  if (parentId !== undefined && parentId !== null) body.parent = { id: parentId };
-  return request('POST', `${prBase(creds, project, repo)}/${id}/comments`, creds, body, deps.fetchImpl);
+  if (parentId !== undefined && parentId !== null) body.parent = { id: wholeNumber(parentId, 'parentId') };
+  return request('POST', `${prUrl(creds, args)}/comments`, creds, body, deps.fetchImpl);
 }
 
 // A task on a PR is a blocker comment with severity BLOCKER. Resolve it by
 // flipping its state to RESOLVED; the comment version is required by Bitbucket.
-export async function resolveTask(creds, { project, repo, id, commentId }, deps = {}) {
-  const base = prBase(creds, project, repo);
-  const current = await request('GET', `${base}/${id}/comments/${commentId}`, creds, undefined, deps.fetchImpl);
+export async function resolveTask(creds, args, deps = {}) {
+  const url = `${prUrl(creds, args)}/comments/${wholeNumber(args.commentId, 'commentId')}`;
+  const current = await request('GET', url, creds, undefined, deps.fetchImpl);
   const body = { version: current.version, state: 'RESOLVED' };
-  return request('PUT', `${base}/${id}/comments/${commentId}`, creds, body, deps.fetchImpl);
+  return request('PUT', url, creds, body, deps.fetchImpl);
 }
 
-export async function setDraft(creds, { project, repo, id, draft }, deps = {}) {
-  const base = prBase(creds, project, repo);
-  const pr = await request('GET', `${base}/${id}`, creds, undefined, deps.fetchImpl);
+export async function setDraft(creds, args, deps = {}) {
+  const { draft } = args;
+  // Not Boolean(draft): the string "false" is truthy, and this PUT replaces
+  // the pull request, so a caller that sent the word got the opposite flag.
+  if (typeof draft !== 'boolean') invalid('draft', draft, 'true or false');
+  const url = prUrl(creds, args);
+  const pr = await request('GET', url, creds, undefined, deps.fetchImpl);
   // Bitbucket PUT has REPLACE semantics: any omitted field is wiped. SIG-4884
   // lost reviewers this way. Re-send title, description and the live reviewer
   // list unchanged so only `draft` changes.
@@ -130,24 +192,27 @@ export async function setDraft(creds, { project, repo, id, draft }, deps = {}) {
     version: pr.version,
     title: pr.title,
     description: pr.description ?? '',
-    draft: Boolean(draft),
+    draft,
     reviewers: (pr.reviewers ?? []).map((r) => ({ user: { name: r.user.name } })),
   };
-  return request('PUT', `${base}/${id}`, creds, body, deps.fetchImpl);
+  return request('PUT', url, creds, body, deps.fetchImpl);
 }
 
 // Merge requires the current PR version. message/strategyId are optional.
-export async function mergePullRequest(creds, { project, repo, id, version, message, strategyId }, deps = {}) {
-  const base = prBase(creds, project, repo);
-  let v = version;
-  if (v === undefined || v === null) {
-    const pr = await request('GET', `${base}/${id}`, creds, undefined, deps.fetchImpl);
+export async function mergePullRequest(creds, args, deps = {}) {
+  const url = prUrl(creds, args);
+  const message = optionalText(args.message, 'message');
+  const strategyId = optionalText(args.strategyId, 'strategyId');
+  // A version starts at 0, so 0 is a value here and not "none given".
+  let v = args.version === undefined || args.version === null ? undefined : wholeNumber(args.version, 'version', 0);
+  if (v === undefined) {
+    const pr = await request('GET', url, creds, undefined, deps.fetchImpl);
     v = pr.version;
   }
   const body = { version: v };
   if (message) body.message = message;
   if (strategyId) body.strategyId = strategyId;
-  return request('POST', `${base}/${id}/merge`, creds, body, deps.fetchImpl);
+  return request('POST', `${url}/merge`, creds, body, deps.fetchImpl);
 }
 
 // --- MCP wiring ------------------------------------------------------------
