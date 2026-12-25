@@ -58,6 +58,11 @@ The client passes the `BITBUCKET_*` variables through from its own environment.
 - `bitbucket_set_draft` re-sends the title, description and full reviewer list
   on the PUT that Bitbucket requires, because a Bitbucket PUT replaces the whole
   resource and would otherwise drop the reviewers.
+- Every argument that ends up in a URL is checked before a request is built:
+  project keys and repository slugs by their shape, ids, versions and page
+  sizes as whole numbers, `state` against the four values Bitbucket knows. A
+  value with a slash, a query or a fragment in it is refused, so one tool
+  cannot be steered to another tool's endpoint.
 
 ## Development
 
