@@ -1,5 +1,10 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
+import { spawn } from 'node:child_process';
+import { cpSync, mkdtempSync, readFileSync, rmSync, symlinkSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { dirname, join } from 'node:path';
+import { fileURLToPath } from 'node:url';
 import {
   getEnv, getCredentials, authHeader, request,
   listPullRequests, getMergeStatus, addComment, setDraft, resolveTask, dispatch,
@@ -135,4 +140,79 @@ test('buildServer returns a server exposing exactly the TOOLS set', () => {
   const server = buildServer();
   assert.ok(server);
   assert.ok(TOOLS.length >= 8);
+});
+
+const ENTRY = fileURLToPath(new URL('../index.js', import.meta.url));
+
+// Start an entry file the way a client does and hand back its answer to
+// `initialize`. A server that exits without saying anything is the failure
+// these tests exist for, so that is reported as what it is rather than as a
+// timeout.
+function initialize(entry) {
+  return new Promise((resolve, reject) => {
+    const child = spawn(process.execPath, [entry], { stdio: ['pipe', 'pipe', 'pipe'] });
+    let out = '';
+    let answered = false;
+    const timer = setTimeout(() => { child.kill(); reject(new Error(`no answer within 15 s from ${entry}`)); }, 15000);
+    child.stdout.on('data', (d) => {
+      out += d;
+      if (answered || !out.includes('\n')) return;
+      answered = true;
+      // Closing stdin lets the server leave on its own, which is what flushes
+      // its coverage; the kill in the timer above is only the backstop.
+      child.stdin.end();
+    });
+    child.on('exit', (code) => {
+      clearTimeout(timer);
+      if (!answered) return reject(new Error(`exited with ${code} and said nothing`));
+      resolve(JSON.parse(out.split('\n')[0]));
+    });
+    child.stdin.write(`${JSON.stringify({
+      jsonrpc: '2.0', id: 1, method: 'initialize',
+      params: { protocolVersion: '2024-11-05', capabilities: {}, clientInfo: { name: 'test', version: '1' } },
+    })}\n`);
+  });
+}
+
+test('the entry file carries a shebang, so the npm bin link can execute it', () => {
+  assert.match(readFileSync(ENTRY, 'utf8'), /^#!\/usr\/bin\/env node\n/);
+});
+
+test('the server starts when it is launched through a link, as an npm bin is', async () => {
+  // npm links the bin name to index.js. argv[1] is then the link and
+  // import.meta.url the file behind it; compared as strings they differ, and
+  // the server used to exit 0 without connecting.
+  const dir = mkdtempSync(join(tmpdir(), 'bb bin '));
+  try {
+    const link = join(dir, 'bb-server-mcp');
+    symlinkSync(ENTRY, link);
+    const answer = await initialize(link);
+    assert.equal(answer.id, 1);
+    assert.ok(answer.result?.serverInfo, JSON.stringify(answer));
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('the server starts when node is given its directory, or its name without the extension', async () => {
+  // Node finds index.js for both and leaves argv[1] as it was typed.
+  for (const entry of [dirname(ENTRY), join(dirname(ENTRY), 'index')]) {
+    const answer = await initialize(entry);
+    assert.ok(answer.result?.serverInfo, `${entry}: ${JSON.stringify(answer)}`);
+  }
+});
+
+test('the server starts from a directory whose name has a space in it', async () => {
+  // A file URL spells the space %20 and argv[1] does not, which was the other
+  // way the string comparison failed. A real copy, not a link: the path of the
+  // file itself has to carry the space.
+  const dir = mkdtempSync(join(tmpdir(), 'bb space '));
+  try {
+    cpSync(ENTRY, join(dir, 'index.js'));
+    symlinkSync(join(dirname(ENTRY), 'node_modules'), join(dir, 'node_modules'), 'dir');
+    const answer = await initialize(join(dir, 'index.js'));
+    assert.ok(answer.result?.serverInfo, JSON.stringify(answer));
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
 });

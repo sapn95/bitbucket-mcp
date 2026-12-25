@@ -1,3 +1,4 @@
+#!/usr/bin/env node
 // Bitbucket Server / Data Center MCP server.
 //
 // Wraps the Bitbucket REST 1.0 API for pull-request work: list, read, merge
@@ -15,6 +16,9 @@
 import { Server } from '@modelcontextprotocol/sdk/server/index.js';
 import { StdioServerTransport } from '@modelcontextprotocol/sdk/server/stdio.js';
 import { ListToolsRequestSchema, CallToolRequestSchema } from '@modelcontextprotocol/sdk/types.js';
+import { realpathSync } from 'node:fs';
+import { createRequire } from 'node:module';
+import { fileURLToPath } from 'node:url';
 
 // --- credentials -----------------------------------------------------------
 
@@ -314,7 +318,28 @@ export function buildServer() {
 }
 
 // Start only when run directly, so tests can import the functions above.
-if (import.meta.url === `file://${process.argv[1]}`) {
+//
+// "Directly" is decided by comparing real paths. Comparing import.meta.url with
+// `file://${process.argv[1]}` as strings was wrong twice over: npm links the
+// bin name to this file, so argv[1] is the link while import.meta.url is the
+// file behind it, and a file URL percent-encodes a space that argv[1] spells
+// out. Either way the comparison failed, nothing connected, and the process
+// exited 0 without a word: a server that "started" and was not there.
+//
+// argv[1] is also what was typed and not the file that was found: `node
+// <directory>` and `node <directory>/index` run this file too. resolve() finds
+// it the way node does.
+function runDirectly() {
+  if (!process.argv[1]) return false;
+  try {
+    const started = createRequire(import.meta.url).resolve(process.argv[1]);
+    return realpathSync(started) === realpathSync(fileURLToPath(import.meta.url));
+  } catch {
+    return false;
+  }
+}
+
+if (runDirectly()) {
   const server = buildServer();
   await server.connect(new StdioServerTransport());
 }
