@@ -194,6 +194,14 @@ test('the server starts when it is launched through a link, as an npm bin is', a
   }
 });
 
+test('the server starts when node is given its directory, or its name without the extension', async () => {
+  // Node finds index.js for both and leaves argv[1] as it was typed.
+  for (const entry of [dirname(ENTRY), join(dirname(ENTRY), 'index')]) {
+    const answer = await initialize(entry);
+    assert.ok(answer.result?.serverInfo, `${entry}: ${JSON.stringify(answer)}`);
+  }
+});
+
 test('the server starts from a directory whose name has a space in it', async () => {
   // A file URL spells the space %20 and argv[1] does not, which was the other
   // way the string comparison failed. A real copy, not a link: the path of the
