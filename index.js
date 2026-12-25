@@ -136,8 +136,10 @@ function prUrl(creds, { project, repo, id }) {
 
 // --- read ------------------------------------------------------------------
 
-export function listPullRequests(creds, { project, repo, state = 'OPEN', limit = 25 }, deps = {}) {
-  const url = `${prBase(creds, project, repo)}?state=${prState(state)}&limit=${wholeNumber(limit, 'limit')}`;
+// `??` and not a default in the signature: some clients send null for an
+// argument they leave out, and null is not one of the states.
+export function listPullRequests(creds, { project, repo, state, limit }, deps = {}) {
+  const url = `${prBase(creds, project, repo)}?state=${prState(state ?? 'OPEN')}&limit=${wholeNumber(limit ?? 25, 'limit')}`;
   return request('GET', url, creds, undefined, deps.fetchImpl);
 }
 

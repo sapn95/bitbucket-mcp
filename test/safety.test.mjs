@@ -95,6 +95,11 @@ test('ordinary names still reach the URL they name', async () => {
   await call('bitbucket_list_pull_requests', { project: 'P', repo: 'r', state: 'merged', limit: 5 }, list);
   assert.match(list.calls[0].url, /\/pull-requests\?state=MERGED&limit=5$/);
 
+  // null is how some clients spell an argument they leave out.
+  const bare = fakeFetch({ body: { values: [] } });
+  await call('bitbucket_list_pull_requests', { project: 'P', repo: 'r', state: null, limit: null }, bare);
+  assert.match(bare.calls[0].url, /\/pull-requests\?state=OPEN&limit=25$/);
+
   // Version 0 is the version of a pull request nobody has touched yet: it must
   // be sent as given, not looked up as if it were missing.
   const merge = fakeFetch({ body: { state: 'MERGED' } });
