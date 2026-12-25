@@ -91,9 +91,29 @@ test('a request that runs into the time limit says so, and a write says it may h
   // never ends are the same silence.
   const stalls = async () => ({ ok: true, status: 200, text: timedOut });
   await assert.rejects(() => request('GET', 'https://x', CREDS, undefined, stalls), /gave no answer within 30 s/);
-  // Any other failure is passed on as it is.
+  // Any other failure of a read is passed on as it is.
   const broken = async () => { throw new TypeError('fetch failed'); };
   await assert.rejects(() => request('GET', 'https://x', CREDS, undefined, broken), /^TypeError: fetch failed$/);
+});
+
+test('a write without an answer says that it may have been carried out, a refused one does not', async () => {
+  // The merge can be through when the connection breaks, or when the gateway in
+  // front of Bitbucket stops waiting for it.
+  const broken = async () => { throw new TypeError('fetch failed'); };
+  await assert.rejects(
+    () => request('POST', 'https://x', CREDS, { version: 1 }, broken),
+    /^Error: Bitbucket POST got no answer \(fetch failed\); it may still have been carried out/,
+  );
+  const answers = (status) => async () => ({ ok: false, status, text: async () => '<h1>gateway</h1>' });
+  for (const status of [502, 503, 504]) {
+    await assert.rejects(
+      () => request('PUT', 'https://x', CREDS, {}, answers(status)),
+      (e) => e.status === status && e.message.startsWith(`Bitbucket PUT ${status}; it may still have been carried out`),
+    );
+    await assert.rejects(() => request('GET', 'https://x', CREDS, undefined, answers(status)), (e) => e.message === `Bitbucket GET ${status}`);
+  }
+  // Bitbucket's own no is a no.
+  await assert.rejects(() => request('POST', 'https://x', CREDS, {}, answers(409)), (e) => e.message === 'Bitbucket POST 409');
 });
 
 test('a redirect is an error that names the host it points to, and nothing else of the address', async () => {

@@ -59,7 +59,7 @@ function checkedUrl(value) {
   // A loopback address is the exception: nothing leaves the machine there.
   const loopback = /^(localhost|127(\.\d{1,3}){3}|\[::1\])$/.test(parsed.hostname);
   if (parsed.protocol !== 'https:' && !(parsed.protocol === 'http:' && loopback)) {
-    throw new Error('BITBUCKET_URL must be an https:// address: the user name and token are sent with every request (http:// is accepted for localhost only)');
+    throw new Error('BITBUCKET_URL must be an https:// address: the user name and token are sent with every request (http:// is accepted for a loopback address only)');
   }
   return value;
 }
@@ -71,10 +71,19 @@ export function authHeader(creds) {
 
 // --- HTTP core -------------------------------------------------------------
 
-// How long one request may take, the answer's body included. Bitbucket answers
-// these calls in about a second; without a limit a server that never answered
-// held the tool call open for good.
+// How long one request may take, the answer's body included. Without a limit
+// here a silent server held the tool call for as long as fetch puts up with it,
+// which is five minutes in Node. A merge that runs hooks on the server can take
+// longer than this; `maybeDone` is what the caller is told then.
 const TIMEOUT_MS = 30000;
+
+// For a write, no answer is not "it did not happen": the request may have
+// arrived before the time ran out or the connection broke. The message says so,
+// so that nobody repeats a merge blindly.
+const maybeDone = (method) => (method === 'GET' ? '' : '; it may still have been carried out, so read the pull request before trying again');
+
+// What a gateway says that got nothing back from Bitbucket itself.
+const NO_ANSWER = [502, 503, 504];
 
 function failure(message, status, body) {
   const err = new Error(message);
@@ -98,10 +107,10 @@ function redirectHost(response, url) {
 // Injectable so tests never touch the network.
 export async function request(method, url, creds, body, fetchImpl = fetch) {
   const headers = { Authorization: authHeader(creds), Accept: 'application/json' };
-  // redirect: 'manual', because the REST API never answers a correct request
-  // with a redirect. A gateway in front of it does, to its sign-in page, and
-  // followed that page came back as a 200: a merge or a comment "succeeded"
-  // with a page of HTML and nothing had happened.
+  // redirect: 'manual', because a gateway in front of the REST API redirects an
+  // expired session to its sign-in page, and followed that page came back as a
+  // 200: a merge or a comment "succeeded" with a page of HTML and nothing had
+  // happened.
   const init = { method, headers, redirect: 'manual', signal: AbortSignal.timeout(TIMEOUT_MS) };
   if (body !== undefined) {
     headers['Content-Type'] = 'application/json';
@@ -114,14 +123,15 @@ export async function request(method, url, creds, body, fetchImpl = fetch) {
     text = await response.text();
   } catch (e) {
     if (e?.name === 'TimeoutError') {
-      // For a write this is not "it did not happen": the request may have
-      // arrived. The message says so, so that nobody repeats a merge blindly.
-      throw new Error(`Bitbucket ${method} gave no answer within ${TIMEOUT_MS / 1000} s${method === 'GET' ? '' : '; it may still have been carried out, so read the pull request before trying again'}`, { cause: e });
+      throw new Error(`Bitbucket ${method} gave no answer within ${TIMEOUT_MS / 1000} s${maybeDone(method)}`, { cause: e });
     }
-    throw e;
+    // A read that failed is what it is. A write whose connection broke is as
+    // open as one that ran out of time.
+    if (method === 'GET') throw e;
+    throw new Error(`Bitbucket ${method} got no answer (${e?.message || e})${maybeDone(method)}`, { cause: e });
   }
   if (response.status >= 300 && response.status < 400) {
-    throw failure(`Bitbucket ${method} ${response.status}: redirected to ${redirectHost(response, url)} and not followed. The REST API does not redirect; check BITBUCKET_URL and the token.`, response.status, null);
+    throw failure(`Bitbucket ${method} ${response.status}: redirected to ${redirectHost(response, url)} and not followed. Check BITBUCKET_URL and the token, and whether the repository was renamed or moved.`, response.status, null);
   }
   let data = null;
   let json = true;
@@ -135,7 +145,9 @@ export async function request(method, url, creds, body, fetchImpl = fetch) {
       data = { raw: text.slice(0, 300) };
     }
   }
-  if (!response.ok) throw failure(`Bitbucket ${method} ${response.status}`, response.status, data);
+  if (!response.ok) {
+    throw failure(`Bitbucket ${method} ${response.status}${NO_ANSWER.includes(response.status) ? maybeDone(method) : ''}`, response.status, data);
+  }
   if (!json) {
     throw failure(`Bitbucket ${method} ${response.status}: the answer is not JSON, so it did not come from the REST API (a sign-in page or a gateway?). Nothing in it says the request was carried out.`, response.status, data);
   }
