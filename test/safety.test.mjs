@@ -52,10 +52,10 @@ test('every tool exposes a name, description and object input schema', () => {
 
 // npm records where it fetched each package from: one `resolved` URL per
 // package in package-lock.json. A lockfile written on a machine that is
-// pointed at a private mirror therefore publishes that mirror's host name,
-// and the first commit of this repository did. `.npmrc` keeps it from
-// happening; the lockfile test is what notices when it happened anyway,
-// because `npm ci` installs from the URLs that are already written down.
+// pointed at a private mirror therefore publishes that mirror's host name.
+// `.npmrc` pins the default registry against that. The lockfile test is what
+// notices when it happened anyway, through a scoped registry for instance, and
+// it reads the URLs themselves because they are what `npm ci` goes by.
 //
 // An allow list, not a list of hosts to refuse: naming a private registry in
 // a public test would publish the very name the test is there to keep out.
